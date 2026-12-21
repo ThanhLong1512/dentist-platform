@@ -1,0 +1,56 @@
+# Legacy Security Audit (`BE-Dentist` & `FE-Dentist`)
+
+Verified against the legacy codebases during Phase 0. Every finding below was confirmed with exact `file:line` references.
+
+---
+
+## 1. Findings Summary Table
+
+| ID | Severity | CWE | Location | Description | Exploit Scenario | How v2 Prevents It |
+|---|---|---|---|---|---|---|
+| **L1** | Critical | CWE-798 | `BE: config/paymentConfig.js:4-30`, `BE: services/paymentService.js:187-188,235,243-244` | Hardcoded MoMo/ZaloPay/VNPay keys and ngrok URLs in source code. | Anyone reading the public repo can forge payment payloads or intercept callbacks. | Phase 1 & 6: All secrets via Zod-validated env config; `gitleaks` in pre-commit & CI. |
+| **L2** | High | CWE-942 | `BE: config/corsOption.js:23,26`, `BE: index.js:65` | `corsOption` falls through to `callback(null, true)` even when `isAllowed` is false; `app.options("*", cors())` overrides with wildcard. | Any malicious website can make credentialed cross-origin requests to the API. | Phase 1 & 10: Exact-origin allowlist from config; reject unknown origins with error. |
+| **L3** | High | CWE-20 | `BE: routes/authRoutes.js`, `accountRoutes.js`, `orderRoutes.js`, `employeeRoutes.js`, `shiftRoutes.js`, `reviewRoutes.js`, `searchRoutes.js` | Missing Joi validation middleware on 9 of 18 route groups. | Clients send unexpected types, extra privileged fields, or malformed payloads. | Phase 1 & 3+: Global `nestjs-zod` pipe with `packages/contracts` stripping unknown fields on every endpoint. |
+| **L4** | High | CWE-922 | `FE: src/utils/authStorage.js:1,5,9,12,23,41`, `FE: src/utils/authorizedAxios.js:16`, `FE: src/App.jsx:65-66,76,86` | `accessToken` and `userInfo` stored in `localStorage` and sent via `Authorization: Bearer`. | Any XSS payload immediately exfiltrates tokens for full account takeover. | Phase 3 & 9: Tokens only in `HttpOnly; Secure; SameSite=Lax` cookies; no auth state in `localStorage`. |
+| **L5** | Medium | CWE-613 | `BE: controllers/authController.js:84-91,173-180` | `logout` deletes session/cookies inside `if (!user)` (inverted condition); `register` sends Twilio SMS to hardcoded `+84348859428`. | Logging out leaves active sessions valid in DB and browser; every signup spams one hardcoded phone number. | Phase 3: Proper session revocation in Postgres + Redis `token_version`; `SmsPort` off by default. |
+| **L6** | Medium | CWE-770 | `BE: index.js:83-92` | Rate limiter `keyGenerator` trusts raw `req.headers["x-forwarded-for"]`. | Attacker sends random `X-Forwarded-For` header on each request to bypass rate limits. | Phase 1 & 3: Set exact `trust proxy` hops; key rate limits on framework-derived IP + account ID in Redis. |
+| **R1** | Critical | CWE-640 | `FE: src/pages/ForgotPassword.jsx:48-57`, `BE: controllers/authController.js:441-474,685-698` | OTP generated in browser via `Math.random()`; `POST /reset_password` accepts `{ email, password }` with zero token check; `send_recovery_email` acts as an open mail relay. | Attacker resets any user's password (including admin) knowing only their email, or sends phishing emails via clinic SMTP. | Phase 3: 256-bit CSPRNG reset token generated server-side, stored hashed, single-use, 15-min TTL; server-owned email templates only. |
+| **R2** | Critical | CWE-345 | `BE: services/paymentService.js:55-266,304-351`, `BE: controllers/paymentController.js:5-68` | `handleMoMoCallback` and `handleVnPayCallback` never verify HMAC signatures or status codes; `totalPrice` comes from client `req.body`. | Attacker calls callback URL directly to mark unpaid bookings/orders as paid, or pays `1 VND` for an expensive service. | Phase 6: Server-computed integer VND prices; constant-time IPN signature verification; amount/currency/intent matching. |
+| **R3** | Critical | CWE-639 / CWE-269 | `BE: controllers/handlerFactory.js:52-104`, `routes/accountRoutes.js:11,17-23`, `controllers/accountController.js:61-68`, `routes/patientRoutes.js:13-35`, `routes/dentalRecordRoutes.js:16-52`, `routes/orderRoutes.js:7-22` | `PATCH /accounts/:id` allows role `user` with no ownership check or field allowlist; `updateMe` allows setting `isLocked`/`require_2FA`; `user` can CRUD any patient, dental record, and order. | Any logged-in user sends `PATCH /accounts/<ownId>` with `{"role":"admin"}` to become admin, or reads/modifies any patient's dental records. | Phase 3 & 7: Global `AuthGuard` + CASL `PoliciesGuard`, strict DTO allowlists, ownership & facility scoping, role×endpoint matrix tests. |
+| **R4** | High | CWE-306 | `BE: routes/searchRoutes.js:6-8`, `BE: docker-compose.yml:8,16,24-35` | `/search/patients` and `/search/appointments` have no authentication; Elasticsearch runs with `xpack.security.enabled=false` and DB ports are published. | Unauthenticated attacker enumerates all patients and appointments. | Phase 4: Remove Elasticsearch; PostgreSQL FTS behind authenticated `PoliciesGuard` (staff only, facility-scoped). |
+| **R5** | Critical | CWE-798 / CWE-287 | `BE: controllers/authController.js:354-361,405-419` | Google signup sets password to `normalizedEmail + GOOGLE_CLIENT_ID`; Facebook signup has undefined `normalizedEmail`, queries `faceBookID` vs `facebookID`, and skips `debug_token`. | Anyone can log into any Google-created account using `email + public client ID`. | Phase 3: OAuth-only accounts have `password_hash = null`; verify ID token / `debug_token` audience & verified email. |
+| **R6** | High | CWE-287 | `BE: controllers/authController.js:45-78,197-203,230-236,274-281,322-329`, `BE: middlewares/authMiddleware.js:16-43` | Full JWT issued before 2FA verification; `authMiddleware` never checks `is_2fa_verified`; `get2FA_QRCode` leaks raw TOTP secret in JSON. | Attacker with stolen password bypasses 2FA completely using the pre-2FA token. | Phase 3: `mfa_pending` session state machine enforced by guard; TOTP secret encrypted at rest and shown once on enroll. |
+| **R7** | Critical | CWE-306 | `BE: providers/socketProvider.js:8-13,36-92` | Socket.IO has no handshake auth, allows any origin, trusts client `addUser({ userID, role: "admin" })` to join `dashboard:staff`, and trusts `senderID`. | Unauthenticated attacker joins staff room and eavesdrops on all patient chats and appointment updates. | Phase 8: Cookie or single-use ticket handshake auth; server-derived rooms; Zod validation; `senderId` from principal. |
+| **R8** | Medium | CWE-613 | `BE: controllers/authController.js:61,99-133,183-191` | Access JWT valid 10 days, refresh 30 days; `refreshToken` requires non-expired access token, does not rotate, and copies `password` into payload; session keyed by `User-Agent`. | Stolen tokens remain valid for weeks with no reuse detection or per-device revocation. | Phase 3: ≤15m ES256/EdDSA access JWT + rotating hashed opaque refresh token with reuse detection. |
+| **R9** | Medium | CWE-307 / CWE-204 | `BE: controllers/authController.js:45-60` | No per-account brute-force lockout; locked accounts return `404` after password check. | Credential stuffing / brute-force attacks and account lock enumeration. | Phase 3: Redis per-account/IP rate limits + progressive delays; generic error responses. |
+| **R10** | High | CWE-434 | `BE: routes/messageRoutes.js:7-11`, `BE: providers/LocalStorageProvider.js:61-63`, `BE: index.js:75-81` | Chat upload accepts 20 MB with no `fileFilter`, preserves original extension, and serves statically under `/uploads`. | Attacker uploads `.html`/`.svg` containing JS for Stored XSS. | Phase 4 & 8: Magic-byte validation, size limits, `sharp` re-encode & EXIF strip, private bucket + signed URLs. |
+| **R11** | Medium | CWE-250 / CWE-798 | `BE: .github/workflows/cicd.yml:13-29`, `BE: Dockerfile:1-7` | CI passes `DATABASE_PASSWORD` via CLI `-e`, pushes `:latest`, uses `npm install`, runs container as `root`. | Supply-chain risk, secret exposure in process/inspect logs, root container escape. | Phase 1 & 11: Multi-stage non-root images pinned by digest, `pnpm deploy --prod`, Trivy + SBOM + Cosign, `--password-stdin`. |
+| **R12** | Low | CWE-1104 | `BE: package.json:16,18,19,25,45,50` | Uses abandoned/bogus packages (`xss-clean`, `aws-sdk` v2, npm `crypto`, `stream`, self-dep `be-dentist: file:`). | Unpatched dependencies and install/audit noise. | Phase 1: Clean pnpm monorepo with Renovate + `pnpm audit` + OSV-Scanner in CI. |
+| **R13** | Low | CWE-400 | `BE: models/OrderModel.js:46`, `models/ShiftModel.js:59-60`, `middlewares/orderMiddleware.js:1-4`, `shiftMiddleware.js:21-30` | Unbounded `pre(/^find/)` autopopulate hooks; orders lack price snapshots. | N+1 queries and historical price corruption when service prices change. | Phase 2: Explicit Prisma queries; `order_items` snapshots name + unit price. |
+| **A1** | High | CWE-943 | `BE: utils/apiFeatures.js:12-14`, `controllers/handlerFactory.js:244-249` | Regex `$` operator injection runs *after* `mongoSanitize()` on `req.query`. | Query operator manipulation or unhandled 500s on nested query params. | Phase 4: Whitelisted Zod query DTOs + Prisma parameterized queries. |
+| **A2** | High | CWE-639 | `BE: routes/conservationRoutes.js:7-16`, `routes/messageRoutes.js:15-25`, `controllers/messageController.js:17-25` | `GET /messages/` lists all messages; `GET /messages/:conservationID` does not check conversation membership. | Any authenticated user can read any other user's chat history. | Phase 8: Membership check enforced in application service before querying Mongo. |
+| **A3** | Medium | CWE-209 | `BE: controllers/errorController.js:116-138` | If `NODE_ENV !== "production"`, full `error` and `stack` are returned to clients. | Information disclosure of internal paths, packages, and DB schema. | Phase 1: Global RFC 9457 Problem Details filter; never leak stack traces. |
+| **A4** | Low | CWE-400 | `BE: index.js:54` | `connect-timeout` middleware is commented out. | Slowloris / hanging requests can exhaust server resources. | Phase 1 & 10: Request timeouts + outbound call timeouts + circuit breakers. |
+| **A5** | Medium | CWE-284 | `BE: models/AccountModel.js:100-103` | `pre(/^find/)` hides `isLocked: true` accounts globally. | Breaks admin account listing/unlocking and causes `404` on locked login. | Phase 2 & 3: Explicit `status` column in PG; return `403` or generic message per policy. |
+
+---
+
+## 2. Non-Destructive Proof-of-Concept for R3 (Privilege Escalation)
+
+> **Safety:** Run **only** against a local Docker Compose instance with synthetic/dev data. Never run against any deployed environment.
+
+```bash
+# 1. Register or log in as a regular "user" account and capture the accessToken
+curl -s -X POST http://localhost:8080/api/v1/users/login \
+  -H "Content-Type: application/json" \
+  -d '{"email":"patient@example.com","password":"Password123!"}'
+# -> Returns { "accessToken": "<TOKEN>", "_id": "<USER_ID>", "role": "user" }
+
+# 2. Send PATCH /api/v1/accounts/<USER_ID> with {"role": "admin"}
+curl -s -X PATCH http://localhost:8080/api/v1/accounts/<USER_ID> \
+  -H "Authorization: Bearer <TOKEN>" \
+  -H "Content-Type: application/json" \
+  -d '{"role":"admin"}'
+# -> handlerFactory.updateOne runs Account.findByIdAndUpdate(id, req.body, { runValidators: true })
+# -> Returns 200 OK with "role": "admin". Re-logging in mints an admin JWT.
+```
